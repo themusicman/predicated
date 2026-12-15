@@ -35,6 +35,7 @@ defmodule Predicated.MixProject do
   defp deps do
     [
       {:nimble_parsec, "~> 1.2"},
+      {:decimal, "~> 2.0"},
       {:flamel, "~> 1.4"},
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
       {:doctor, "~> 0.22.0", only: [:dev, :test]},
