@@ -106,7 +106,10 @@ defmodule Predicated.Strict.Compiler do
 
   defp infer(%{kind: :list, children: items} = n, _) do
     types = Enum.uniq(Enum.map(items, & &1.type))
-    if length(types) > 1 or Enum.any?(types, &is_tuple/1), do: fail(:invalid_list, n.span)
+
+    if length(types) > 1 or Enum.any?(types, &is_tuple/1) or :null in types,
+      do: fail(:invalid_list, n.span)
+
     Map.put(n, :type, {:list, List.first(types) || :empty})
   end
 
@@ -135,10 +138,11 @@ defmodule Predicated.Strict.Compiler do
     if op == "/" or :decimal in [a, b], do: :decimal, else: :integer
   end
 
-  defp operator("in", a, {:list, t}) when t in [a, :empty], do: :boolean
+  defp operator("in", a, {:list, t}) when a != :null and t in [a, :empty], do: :boolean
 
-  defp operator(op, {:list, t}, a) when op in ["contains", "not contains"] and t in [a, :empty],
-    do: :boolean
+  defp operator(op, {:list, t}, a)
+       when a != :null and op in ["contains", "not contains"] and t in [a, :empty],
+       do: :boolean
 
   defp operator(op, :string, :string) when op in ["contains", "not contains"], do: :boolean
   defp operator(op, a, b) when op in ["==", "!="] and :null in [a, b], do: :boolean

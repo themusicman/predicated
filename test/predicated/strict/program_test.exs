@@ -35,6 +35,20 @@ defmodule Predicated.Strict.ProgramTest do
     assert {:error, %{code: :type_mismatch}} = Predicated.evaluate(p, %{user: %{status: 3}})
   end
 
+  test "literal null membership fails at compile time in both directions" do
+    for source <- [
+          "null in []",
+          "null in [null]",
+          "[] contains null",
+          "[null] contains null",
+          "[] not contains nil",
+          "[null] not contains null"
+        ] do
+      assert {:error, %{phase: :compile, code: code}} = Predicated.compile(source)
+      assert code in [:invalid_list, :type_mismatch]
+    end
+  end
+
   test "presence distinguishes absent from null" do
     assert {:error, %{code: :missing_field}} =
              Predicated.evaluate(compile!("user.status != 'x'"), %{})
