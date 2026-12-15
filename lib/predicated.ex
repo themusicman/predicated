@@ -486,4 +486,14 @@ defmodule Predicated do
     |> Enum.reverse()
     |> Enum.join(" ")
   end
+
+  @doc "Compiles strict expressions against declared fields. Defaults to a boolean result."
+  @spec compile(String.t(), keyword()) :: {:ok, Predicated.Program.t()} | {:error, map()}
+  def compile(source, options \\ []), do: Predicated.Strict.Compiler.compile(source, options)
+
+  @doc "Evaluates a compiled program with a fresh work budget and optional trace."
+  @spec evaluate(Predicated.Program.t(), map(), keyword()) ::
+          {:ok, term()} | {:ok, term(), list()} | {:error, map()}
+  def evaluate(program, candidate, options \\ []),
+    do: Predicated.Strict.Evaluator.evaluate(program, candidate, options)
 end

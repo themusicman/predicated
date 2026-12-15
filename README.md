@@ -33,6 +33,121 @@ Predicated.test("user.role == 'admin'", %{user: %{role: "admin"}})
 #=> true
 ```
 
+## Strict Predicates and Typed Expressions
+
+Use `compile/2` once for each expression and `evaluate/3` for each candidate.
+The existing `test/2,3` API retains its parsing, logging and missing-key behavior.
+
+```elixir
+opts = [fields: %{"user.status" => %{type: :string, nullable: true}}, version: 1]
+source = "present(user.status) AND user.status == 'active'"
+{:ok, program} = Predicated.compile(source, opts)
+Predicated.evaluate(program, %{"user" => %{"status" => "active"}})
+#=> {:ok, true}
+Predicated.evaluate(program, %{})
+#=> {:ok, false}
+```
+
+Both operations return `{:error, %{phase: phase, code: code, span: {start, stop}}}`
+on failure. Spans use zero-based UTF-8 byte offsets with an exclusive end.
+Handle errors separately from a successful false result. Strict operations
+do not log source or values. Programs contain literals and should stay private.
+
+### Schemas and Evaluation
+
+- Declare full dotted names in `fields:`, `params:` and `computed:`. Supply
+  parameter and computed values as maps under the same options at evaluation.
+  The host computes dependencies and passes time explicitly, for example as
+  a `now` parameter. Undeclared or ambiguous names fail compilation.
+- Types are `:boolean`, `:string`, `:integer`, `:decimal`, `:date`,
+  `:datetime` and `{:list, scalar_type}`. Use `%{type: type, nullable: true}`
+  to permit null. Dates and offset timestamps accept ISO 8601 text or Elixir
+  Date and DateTime values. Float inputs are rejected.
+- Use nested maps. Each segment accepts a string or an existing atom. Having
+  both keys at a visited segment is an error. Missing reads fail even for
+  inequality. Guard optional paths with `present(path)`, which counts null as
+  present. Traversing a null or scalar parent is an error.
+- Version 1 supports boolean predicates, comparisons, `in`, `contains`,
+  `not contains`, homogeneous lists, `present` and grouping. Use single quotes
+  for strings, escaping quotes and backslashes with a backslash. Date literals
+  use `'2024-02-29'::DATE` and timestamps use `'2024-02-29T12:00:00Z'::DATETIME`.
+  AND binds tighter than OR. Both short-circuit from left to right. The compiler
+  checks skipped branches too.
+- Version 2 (default) adds value expressions, field comparisons, parameters,
+  computed names and functions. Conditions default to `expect: :boolean`.
+  Supply a value type or `:any` for formulas.
+
+### Arithmetic and Functions
+
+```elixir
+opts = [fields: %{price: :decimal}, params: %{qty: :integer}, expect: :decimal]
+{:ok, total} = Predicated.compile("price * qty", opts)
+{:ok, value} = Predicated.evaluate(total, %{price: "0.10"}, params: %{qty: 3})
+Decimal.to_string(value, :normal)
+#=> "0.30"
+```
+
+Integers remain exact. Fixed-point literals and decimal fields use Decimal.
+Send decimal field values as Decimal structs or fixed-point strings. Preserve
+scale by exporting normal decimal text. Multiplication and division bind
+tighter than addition and subtraction. Mixed integer/decimal arithmetic
+promotes integers. Division returns a decimal and requires an exact result
+unless you use `divide(a, b, scale, mode)`. Use `round(value, scale, mode)`
+to round an existing value. Modes are `'half_even'`, `'half_up'`, `'half_down'`,
+`'floor'`, `'ceiling'`, `'up'` and `'down'`. Scale ranges from 0 to 48.
+
+String functions are `length` (graphemes), `lower`, `upper` and `concat(a, b)`.
+`date_diff(a, b)` returns calendar days, first minus second.
+`duration(a, b, unit)` returns elapsed whole units truncated toward zero.
+Choose `'second'`, `'minute'`, `'hour'` or `'day'` (86,400 seconds).
+
+```elixir
+double = %{name: "double", version: 1, args: [:integer], returns: :integer,
+           description: "Double an integer", cost: 2, params: ["x"], body: "x * 2"}
+opts = [functions: [double], expect: :integer]
+{:ok, program} = Predicated.compile("double(21)", opts)
+{:ok, 42} = Predicated.evaluate(program, %{})
+saved = Predicated.Program.dump(program)
+{:ok, restored} = Predicated.Program.load(saved, opts)
+```
+
+The host supplies the allowed registry. Declarative bodies see only their
+parameters, literals, operators and registered functions. For trusted host code,
+replace `params` and `body` with a matching-arity `callback` function. Review
+callbacks for determinism, cost, purity and data access. Work inside arbitrary
+Elixir cannot be metered. Never accept callback definitions from documents.
+Use immutable function versions and bump them for any behavior change.
+
+### Inspection, Replay and Limits
+
+`program.paths` lists input dependencies by namespace. `program.functions`
+contains reachable definitions and `program.pins` their transitive versions.
+`Predicated.Program.visit(program, fun)` visits root nodes in preorder.
+`Predicated.Program.print(program)` renders grouped source. With `trace: true`,
+success returns `{:ok, value, events}`. Events are `{:visited | :skipped, scope, id}`
+where scope is `:root` or a function name and ID is the node's token byte offset.
+A skipped event covers the whole subtree.
+
+Persist the dump (source, language version and pins) together with the host's
+schema and expected type. Recompile with `load/2` using the original options.
+Unknown language versions and changed pins fail. Never deserialize executable
+program structs from untrusted input.
+
+Compilation allows 16,384 source bytes per expression, 2,048 tokens, 4,096
+bytes per token, depth 64, 512 nodes, 128 children per node and 16 path
+segments. Register up to 64 custom functions with 32 parameters each.
+Integers and decimal coefficients have at most 96 digits. Decimal exponents
+range from -48 to 48. Runtime strings are limited to 16,384 bytes.
+
+Evaluation defaults to 10,000 work units with a ceiling of 100,000. Set
+`budget:` per evaluation. Nodes, path segments, collection validation and
+scans, string chunks of 32 bytes and function costs share one budget. Exhaustion
+returns an error without a partial value. Run `MIX_ENV=test mix run bench/strict.exs`
+to measure local costs. A 4,900-integer full scan used about 0.31 ms and
+a 49,900-integer scan about 3 ms on Elixir 1.20 / OTP 28 during development.
+These measurements guide the defaults and do not guarantee wall-clock limits.
+
+
 ## Query String Syntax
 
 Query strings are the primary way to define predicates. They follow the format:

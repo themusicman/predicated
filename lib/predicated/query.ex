@@ -337,8 +337,6 @@ defmodule Predicated.Query do
     String.contains?(value, "::DATE") or String.contains?(value, "::DATETIME")
   end
 
-  defp contains_cast_suffix?(_), do: false
-
   defp invalid_cast?(value) when is_list(value) do
     Enum.any?(value, &invalid_cast?/1)
   end
