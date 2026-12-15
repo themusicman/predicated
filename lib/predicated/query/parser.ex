@@ -172,28 +172,24 @@ defmodule Predicated.Query.Parser do
 
   defcombinatorp(
     :term,
-    empty()
-    |> choice([
-      grouping
-      |> ignore(optional(whitespace))
+    grouping
+    |> optional(
+      ignore(optional(whitespace))
       |> choice([string("AND"), string("and"), string("And")])
       |> ignore(optional(whitespace))
-      |> concat(parsec(:term)),
-      grouping
-    ])
+      |> concat(parsec(:term))
+    )
   )
 
   defcombinatorp(
     :expr,
-    empty()
-    |> choice([
-      parsec(:term)
-      |> ignore(optional(whitespace))
+    parsec(:term)
+    |> optional(
+      ignore(optional(whitespace))
       |> choice([string("OR"), string("or"), string("Or")])
       |> ignore(optional(whitespace))
-      |> concat(parsec(:expr)),
-      parsec(:term)
-    ])
+      |> concat(parsec(:expr))
+    )
   )
 
   defparsec(:parse, parsec(:expr), export_metadata: true)
