@@ -70,6 +70,19 @@ defmodule Predicated.Strict.ExpressionsTest do
              value("x*x", [fields: %{x: :integer}], %{x: Integer.pow(10, 60)})
   end
 
+  test "fixed-point inputs retain all 96 coefficient digits" do
+    whole = String.duplicate("9", 94)
+    amount = whole <> ".25"
+    assert {:ok, d} = value(amount <> "+0.01")
+    assert Decimal.to_string(d) == whole <> ".26"
+
+    assert {:ok, rounded} =
+             value("round(x,1,'half_even')", [fields: %{x: :decimal}], %{x: "-" <> amount})
+
+    assert Decimal.to_string(rounded) == "-" <> whole <> ".2"
+    assert {:error, %{code: :overflow}} = value(amount <> "1")
+  end
+
   test "division and signed rounding" do
     for {expr, expected} <- [
           {"1/8", "0.125"},

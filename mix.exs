@@ -35,10 +35,10 @@ defmodule Predicated.MixProject do
   defp deps do
     [
       {:nimble_parsec, "~> 1.2"},
-      {:decimal, "~> 2.0"},
+      {:decimal, "~> 2.0 or ~> 3.0"},
       {:flamel, "~> 1.4"},
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
-      {:doctor, "~> 0.22.0", only: [:dev, :test]},
+      {:doctor, "~> 0.22.0 or ~> 0.23.0", only: [:dev, :test]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
     ]
   end

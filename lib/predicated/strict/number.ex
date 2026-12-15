@@ -24,7 +24,20 @@ defmodule Predicated.Strict.Number do
     unless byte_size(s) <= 146 and Regex.match?(~r/\A-?\d+(?:\.\d+)?\z/, s),
       do: throw(:invalid_decimal)
 
-    checked(Decimal.new(s))
+    # Decimal 3 limits text parsing to 34 digits. Apply our own bounds on both majors.
+    {sign, digits} =
+      case s do
+        "-" <> rest -> {-1, rest}
+        _ -> {1, s}
+      end
+
+    {coefficient, exponent} =
+      case String.split(digits, ".") do
+        [whole] -> {whole, 0}
+        [whole, fraction] -> {whole <> fraction, -byte_size(fraction)}
+      end
+
+    checked(Decimal.new(sign, String.to_integer(coefficient), exponent))
   end
 
   def decimal(n), do: checked(n) |> Decimal.new()
