@@ -35,18 +35,24 @@ defmodule Predicated.Program do
   @doc "Prints the expression with explicit grouping."
   @spec print(t()) :: String.t()
   def print(%__MODULE__{root: root, source: source}) do
-    text = render(root)
+    text = IO.iodata_to_binary(render(root))
     if byte_size(text) > 16_384, do: source, else: text
   end
 
   defp render(%{kind: :binary, value: op, children: [a, b]}),
-    do: "(#{render(a)} #{op} #{render(b)})"
+    do: [?(, render(a), ?\s, op, ?\s, render(b), ?)]
 
   defp render(%{kind: :call, value: name, children: args}),
-    do: "#{name}(#{Enum.map_join(args, ", ", &render/1)})"
+    do: [name, ?(, render_args(args), ?)]
 
-  defp render(%{kind: :list, children: args}), do: "[#{Enum.map_join(args, ", ", &render/1)}]"
+  defp render(%{kind: :list, children: args}),
+    do: [?[, render_args(args), ?]]
+
   defp render(node), do: node.text
+
+  defp render_args([]), do: []
+  defp render_args([a]), do: render(a)
+  defp render_args([a | rest]), do: [render(a) | Enum.map(rest, &[", ", render(&1)])]
 
   @doc "Returns the source, language version and required function versions for storage."
   @spec dump(t()) :: map()

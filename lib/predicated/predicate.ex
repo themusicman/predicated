@@ -84,34 +84,70 @@ defmodule Predicated.Predicate do
       "age > 21 AND"
   """
   @spec to_query(t()) :: String.t()
-  def to_query(%{predicates: [_ | _] = predicates} = predicate) do
-    grouping =
-      Enum.reduce(predicates, [], fn predicate, acc ->
-        [to_query(predicate), acc]
-      end)
-      |> Enum.reverse()
-      |> Enum.join(" ")
-
-    ["(#{grouping})"]
-    |> append_logical_operator(predicate.logical_operator)
-    |> Enum.join(" ")
+  def to_query(predicate) do
+    predicate
+    |> to_query_iodata()
+    |> IO.iodata_to_binary()
   end
 
-  def to_query(%{condition: condition} = predicate) when not is_nil(condition) do
-    parts =
-      [
-        condition.identifier,
-        condition.comparison_operator,
-        get_expression_value(condition.expression)
-      ]
-      |> append_logical_operator(predicate.logical_operator)
+  @doc false
+  @spec to_query_iodata_list([t()]) :: iodata()
+  def to_query_iodata_list([]), do: []
+  def to_query_iodata_list([single]), do: to_query_iodata(single)
 
-    Enum.join(parts, " ")
+  def to_query_iodata_list([first | rest]) do
+    [to_query_iodata(first) | Enum.map(rest, &[?\s | to_query_iodata(&1)])]
   end
 
-  def to_query(_) do
-    ""
+  defp to_query_iodata(%{predicates: [_ | _] = predicates} = predicate) do
+    inner = [?(, to_query_iodata_list(predicates), ?)]
+
+    case predicate.logical_operator do
+      nil -> inner
+      op -> [inner, ?\s, get_logical_operator(op)]
+    end
   end
+
+  defp to_query_iodata(%{condition: condition} = predicate) when not is_nil(condition) do
+    base = [
+      condition.identifier,
+      ?\s,
+      condition.comparison_operator,
+      ?\s,
+      format_expression_iodata(condition.expression)
+    ]
+
+    case predicate.logical_operator do
+      nil -> base
+      op -> [base, ?\s, get_logical_operator(op)]
+    end
+  end
+
+  defp to_query_iodata(_), do: []
+
+  defp format_expression_iodata(expression) when is_integer(expression),
+    do: Integer.to_string(expression)
+
+  defp format_expression_iodata(expression) when is_float(expression),
+    do: Float.to_string(expression)
+
+  defp format_expression_iodata(true), do: "true"
+  defp format_expression_iodata(false), do: "false"
+
+  defp format_expression_iodata(%DateTime{} = expression),
+    do: [?', DateTime.to_iso8601(expression), "'::DATETIME"]
+
+  defp format_expression_iodata(%NaiveDateTime{} = expression),
+    do: [?', DateTime.to_iso8601(expression), "'::DATETIME"]
+
+  defp format_expression_iodata(%Date{} = expression),
+    do: [?', Date.to_iso8601(expression), "'::DATE"]
+
+  defp format_expression_iodata(expression) when is_binary(expression),
+    do: [?', expression, ?']
+
+  defp format_expression_iodata(expression),
+    do: [?', to_string(expression), ?']
 
   @doc """
   Appends a closing parenthesis to a list of query parts.

@@ -53,14 +53,13 @@ defmodule Predicated.Query.Parser do
   # Identifier must be one or more dot-separated segments.
   # Each segment must start with a letter or underscore, followed by letters, digits, or underscores.
   identifier_segment =
-    utf8_string([?a..?z, ?A..?Z, ?_], 1)
-    |> optional(utf8_string([?a..?z, ?A..?Z, ?0..?9, ?_], min: 0))
-    |> reduce({Enum, :join, [""]})
+    ascii_string([?a..?z, ?A..?Z, ?_], 1)
+    |> optional(ascii_string([?a..?z, ?A..?Z, ?0..?9, ?_], min: 0))
 
   identifier =
     identifier_segment
-    |> repeat(ignore(string(".")) |> concat(identifier_segment))
-    |> reduce({Enum, :join, ["."]})
+    |> repeat(string(".") |> concat(identifier_segment))
+    |> reduce({:to_bin, []})
     |> unwrap_and_tag(:identifier)
 
   boolean_expression =
@@ -73,7 +72,6 @@ defmodule Predicated.Query.Parser do
       string("FALSE"),
       string("False")
     ])
-    |> reduce({Enum, :join, [""]})
     |> unwrap_and_tag(:boolean_expression)
 
   nil_expression =
@@ -86,13 +84,11 @@ defmodule Predicated.Query.Parser do
       string("NULL"),
       string("Null")
     ])
-    |> reduce({Enum, :join, [""]})
     |> unwrap_and_tag(:nil_expression)
 
   cast =
-    empty()
-    |> string("::")
-    |> utf8_string([?a..?z, ?A..?Z], min: 1)
+    string("::")
+    |> ascii_string([?a..?z, ?A..?Z], min: 1)
 
   string_expression =
     ignore(optional(whitespace))
@@ -100,26 +96,26 @@ defmodule Predicated.Query.Parser do
     |> utf8_string([{:not, ?'}], min: 0)
     |> ignore(string("'"))
     |> optional(cast)
-    |> reduce({Enum, :join, [""]})
+    |> reduce({:to_bin, []})
     |> unwrap_and_tag(:string_expression)
 
   # Support integers, floats, and scientific notation (e.g., 1.23e10, .5, -1e-9)
   number_expression =
     ignore(optional(whitespace))
     |> optional(string("-"))
-    |> utf8_string([?0..?9, ?., ?e, ?E, ?+, ?-], min: 1)
-    |> reduce({Enum, :join, [""]})
+    |> ascii_string([?0..?9, ?., ?e, ?E, ?+, ?-], min: 1)
+    |> reduce({:to_bin, []})
     |> unwrap_and_tag(:number_expression)
 
   list_expression =
     ignore(optional(whitespace))
     |> string("[")
-    |> utf8_string(
+    |> ascii_string(
       [?a..?z, ?A..?Z, ?0..?9, ?_, ?=, ?>, ?<, ?\s, ?-, ?:, ?., 44, ?'],
       min: 0
     )
     |> string("]")
-    |> reduce({Enum, :join, [""]})
+    |> reduce({:to_bin, []})
     |> unwrap_and_tag(:list_expression)
 
   expression =
@@ -148,7 +144,6 @@ defmodule Predicated.Query.Parser do
       string("CONTAINS"),
       string("contains")
     ])
-    |> reduce({Enum, :join, [""]})
     |> unwrap_and_tag(:comparison_operator)
 
   comparison =
@@ -193,4 +188,7 @@ defmodule Predicated.Query.Parser do
   )
 
   defparsec(:parse, parsec(:expr), export_metadata: true)
+
+  defp to_bin([bin]), do: bin
+  defp to_bin(iodata), do: IO.iodata_to_binary(iodata)
 end

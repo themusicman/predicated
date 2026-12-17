@@ -79,10 +79,7 @@ defmodule Predicated.Query do
 
     case Parser.parse(normalized) do
       {:ok, results, "", _, _, _} ->
-        results =
-          results
-          |> chunk_results()
-          |> compile_results([])
+        results = compile_parsed_tokens(results, [])
 
         case validate_results(results) do
           :ok -> {:ok, results}
@@ -97,25 +94,81 @@ defmodule Predicated.Query do
     end
   end
 
+  # Single-pass compilation directly from Parser output without intermediate chunks
+  defp compile_parsed_tokens([], acc), do: :lists.reverse(acc)
+
+  defp compile_parsed_tokens([{:grouping, group}, op | rest], acc) when is_binary(op) do
+    predicate = %Predicate{
+      predicates: compile_parsed_tokens(group, []),
+      logical_operator: parse_logical_op(op)
+    }
+
+    compile_parsed_tokens(rest, [predicate | acc])
+  end
+
+  defp compile_parsed_tokens([{:grouping, group}], acc) do
+    predicate = %Predicate{
+      predicates: compile_parsed_tokens(group, []),
+      logical_operator: nil
+    }
+
+    :lists.reverse([predicate | acc])
+  end
+
+  defp compile_parsed_tokens(
+         [{:identifier, id}, {:comparison_operator, cmp}, {expr_kind, expr_val}, op | rest],
+         acc
+       )
+       when is_binary(op) do
+    predicate = %Predicate{
+      condition: %Condition{
+        identifier: id,
+        comparison_operator: normalize_comparison_operator(cmp),
+        expression: cast_tagged_expression(expr_kind, expr_val)
+      },
+      logical_operator: parse_logical_op(op)
+    }
+
+    compile_parsed_tokens(rest, [predicate | acc])
+  end
+
+  defp compile_parsed_tokens(
+         [{:identifier, id}, {:comparison_operator, cmp}, {expr_kind, expr_val}],
+         acc
+       ) do
+    predicate = %Predicate{
+      condition: %Condition{
+        identifier: id,
+        comparison_operator: normalize_comparison_operator(cmp),
+        expression: cast_tagged_expression(expr_kind, expr_val)
+      },
+      logical_operator: nil
+    }
+
+    :lists.reverse([predicate | acc])
+  end
+
+  # Fallback for any unexpected token order
+  defp compile_parsed_tokens(tokens, acc) do
+    rest_compiled = tokens |> chunk_results() |> compile_results([])
+    :lists.reverse(acc, rest_compiled)
+  end
+
   @doc """
   Groups parser results into chunks separated by logical operators.
   """
   @spec chunk_results(list()) :: list()
-  def chunk_results(results) do
-    chunk_fun = fn
-      element, acc when is_binary(element) ->
-        {:cont, Enum.reverse([element | acc]), []}
+  def chunk_results(results), do: chunk_loop(results, [], [])
 
-      element, acc ->
-        {:cont, [element | acc]}
-    end
+  defp chunk_loop([], [], chunks), do: :lists.reverse(chunks)
+  defp chunk_loop([], cur, chunks), do: :lists.reverse([:lists.reverse(cur) | chunks])
 
-    after_fun = fn
-      [] -> {:cont, []}
-      acc -> {:cont, Enum.reverse(acc), []}
-    end
+  defp chunk_loop([element | rest], cur, chunks) when is_binary(element) do
+    chunk_loop(rest, [], [:lists.reverse([element | cur]) | chunks])
+  end
 
-    Enum.chunk_while(results, [], chunk_fun, after_fun)
+  defp chunk_loop([element | rest], cur, chunks) do
+    chunk_loop(rest, [element | cur], chunks)
   end
 
   @doc """
@@ -124,12 +177,58 @@ defmodule Predicated.Query do
   @spec compile_results(list(), [Predicated.Predicate.t()]) :: [Predicated.Predicate.t()]
   def compile_results([], acc) do
     # Return reversed acc since we build it backwards for efficiency
-    Enum.reverse(acc)
+    :lists.reverse(acc)
   end
 
   def compile_results([result | results], acc) do
     new_predicate = compile_single_result(result)
     compile_results(results, [new_predicate | acc])
+  end
+
+  defp compile_single_result([{:grouping, group}, op]) when is_binary(op) do
+    %Predicate{
+      predicates: compile_parsed_tokens(group, []),
+      logical_operator: parse_logical_op(op)
+    }
+  end
+
+  defp compile_single_result([{:grouping, group}]) do
+    %Predicate{
+      predicates: compile_parsed_tokens(group, []),
+      logical_operator: nil
+    }
+  end
+
+  defp compile_single_result([
+         {:identifier, id},
+         {:comparison_operator, cmp},
+         {expr_kind, expr_val},
+         op
+       ])
+       when is_binary(op) do
+    %Predicate{
+      condition: %Condition{
+        identifier: id,
+        comparison_operator: normalize_comparison_operator(cmp),
+        expression: cast_tagged_expression(expr_kind, expr_val)
+      },
+      logical_operator: parse_logical_op(op)
+    }
+  end
+
+  defp compile_single_result([
+         {:identifier, id},
+         {:comparison_operator, cmp},
+         {expr_kind, expr_val}
+       ]) do
+    %Predicate{
+      condition: %Condition{
+        identifier: id,
+        comparison_operator: normalize_comparison_operator(cmp),
+        expression: cast_tagged_expression(expr_kind, expr_val)
+      },
+      logical_operator: nil
+    }
   end
 
   defp compile_single_result(result) do
@@ -165,37 +264,69 @@ defmodule Predicated.Query do
     }
   end
 
+  defp cast_tagged_expression(:string_expression, value) do
+    case :binary.match(value, "::") do
+      :nomatch ->
+        unescape_backslashes(value)
+
+      _ ->
+        value |> cast_date() |> cast_datetime() |> cast_string() |> unwrap_ok_or_nil()
+    end
+  end
+
+  defp cast_tagged_expression(:number_expression, value),
+    do: value |> cast_number() |> unwrap_ok_or_nil()
+
+  defp cast_tagged_expression(:boolean_expression, value),
+    do: value |> cast_boolean() |> unwrap_ok_or_nil()
+
+  defp cast_tagged_expression(:list_expression, value),
+    do: value |> cast_list() |> unwrap_ok_or_nil()
+
+  defp cast_tagged_expression(:nil_expression, value),
+    do: value |> cast_nil() |> unwrap_ok_or_nil()
+
+  defp cast_tagged_expression(_, _), do: nil
+
+  defp unwrap_ok_or_nil({:ok, val}), do: val
+  defp unwrap_ok_or_nil(_), do: nil
+
   @doc """
   Extracts and casts the expression value from a parsed result keyword list.
   """
   @spec get_expression(keyword()) :: any()
   def get_expression(result) do
-    expression_casters()
-    |> Enum.find_value(fn {key, caster} ->
-      case Keyword.get(result, key) do
-        nil -> nil
-        value -> caster.(value)
-      end
-    end)
-    |> Flamel.unwrap_ok_or_nil()
+    find_expression(result)
   end
 
-  defp expression_casters do
-    [
-      {:string_expression, &(&1 |> cast_date() |> cast_datetime() |> cast_string())},
-      {:number_expression, &cast_number/1},
-      {:boolean_expression, &cast_boolean/1},
-      {:list_expression, &cast_list/1},
-      {:nil_expression, &cast_nil/1}
-    ]
+  defp find_expression([]), do: nil
+
+  defp find_expression([{key, value} | _rest])
+       when key in [
+              :string_expression,
+              :number_expression,
+              :boolean_expression,
+              :list_expression,
+              :nil_expression
+            ] and not is_nil(value) do
+    cast_tagged_expression(key, value)
   end
+
+  defp find_expression([_ | rest]), do: find_expression(rest)
 
   @doc """
   Returns true if the string value represents a list (enclosed in brackets).
   """
   @spec list?(String.t()) :: boolean()
-  def list?(value) do
-    String.match?(value, ~r/\[.*\]/)
+  def list?(value) when is_binary(value) do
+    size = byte_size(value)
+
+    if size >= 2 and :binary.at(value, 0) == ?[ and :binary.at(value, size - 1) == ?] and
+         :binary.match(value, "\n") == :nomatch do
+      true
+    else
+      String.match?(value, ~r/\[.*\]/)
+    end
   end
 
   @doc """
@@ -219,18 +350,8 @@ defmodule Predicated.Query do
   @spec cast_list(any()) :: {:ok, list()} | any()
   def cast_list(value) when is_binary(value) do
     if list?(value) do
-      inner =
-        value
-        |> String.trim()
-        |> String.trim_leading("[")
-        |> String.trim_trailing("]")
-
-      list =
-        inner
-        |> split_list_elements()
-        |> Enum.map(&cast_list_element/1)
-
-      {:ok, list}
+      inner = trim_brackets(value)
+      {:ok, parse_list_elements(inner)}
     else
       value
     end
@@ -238,59 +359,169 @@ defmodule Predicated.Query do
 
   def cast_list(value), do: value
 
+  defp trim_brackets(value) do
+    trimmed = trim_ascii_ws(value)
+    size = byte_size(trimmed)
+
+    start = if size > 0 and :binary.at(trimmed, 0) == ?[, do: 1, else: 0
+    stop = if size > start and :binary.at(trimmed, size - 1) == ?], do: size - 1, else: size
+    binary_part(trimmed, start, stop - start)
+  end
+
+  defp parse_list_elements(""), do: []
+
+  defp parse_list_elements(string) do
+    split_and_cast_list(string, string, 0, 0, false, [])
+  end
+
+  defp split_and_cast_list(<<>>, src, start, pos, _in_str, acc) do
+    elem = cast_list_element(binary_part(src, start, pos - start))
+    :lists.reverse([elem | acc])
+  end
+
+  defp split_and_cast_list(<<?', rest::binary>>, src, start, pos, in_str, acc) do
+    split_and_cast_list(rest, src, start, pos + 1, not in_str, acc)
+  end
+
+  defp split_and_cast_list(<<?,, rest::binary>>, src, start, pos, false, acc) do
+    elem = cast_list_element(binary_part(src, start, pos - start))
+    split_and_cast_list(rest, src, pos + 1, pos + 1, false, [elem | acc])
+  end
+
+  defp split_and_cast_list(<<_c, rest::binary>>, src, start, pos, in_str, acc) do
+    split_and_cast_list(rest, src, start, pos + 1, in_str, acc)
+  end
+
   defp cast_list_element(raw) do
-    v = String.trim(raw)
+    v = trim_ascii_ws(raw)
+    size = byte_size(v)
 
-    case Regex.run(~r/^'(.*)'(?:::(\w+))?$/us, v) do
-      [_, content, cast_as] when not is_nil(cast_as) ->
-        cast("#{content}::#{cast_as}")
-
-      [_, content] ->
-        content
-
-      _ ->
-        cast(v)
+    if size >= 2 and :binary.at(v, 0) == ?' do
+      cast_quoted_list_element(v, size)
+    else
+      cast_unquoted_list_element(v)
     end
   end
 
-  defp split_list_elements("") do
-    []
+  defp cast_quoted_list_element(v, size) do
+    if :binary.at(v, size - 1) == ?' do
+      binary_part(v, 1, size - 2)
+    else
+      case find_list_closing_quote(v, size - 1) do
+        {:ok, quote_idx} ->
+          content = binary_part(v, 1, quote_idx - 1)
+          suffix = binary_part(v, quote_idx + 1, size - quote_idx - 1)
+          cast_quoted_suffix(content, suffix, v)
+
+        :error ->
+          cast(v)
+      end
+    end
   end
 
-  defp split_list_elements(string) do
-    # Split by commas that are not inside single-quoted strings
-    graphemes = String.graphemes(string)
+  defp find_list_closing_quote(_v, idx) when idx <= 0, do: :error
 
-    {parts, current, _in_string} =
-      Enum.reduce(graphemes, {[], [], false}, fn ch, {acc, cur, in_str} ->
-        cond do
-          ch == "'" ->
-            {acc, [ch | cur], not in_str}
+  defp find_list_closing_quote(v, idx) do
+    if :binary.at(v, idx) == ?' do
+      {:ok, idx}
+    else
+      find_list_closing_quote(v, idx - 1)
+    end
+  end
 
-          ch == "," and not in_str ->
-            {[Enum.reverse(cur) |> Enum.join("") | acc], [], in_str}
+  defp cast_quoted_suffix(content, "::DATE", _original) do
+    case Date.from_iso8601(content) do
+      {:ok, date} -> date
+      _ -> content <> "::DATE"
+    end
+  end
 
-          true ->
-            {acc, [ch | cur], in_str}
-        end
-      end)
+  defp cast_quoted_suffix(content, "::DATETIME", _original) do
+    case DateTime.from_iso8601(content) do
+      {:ok, dt, _} -> dt
+      _ -> content <> "::DATETIME"
+    end
+  end
 
-    parts = [Enum.reverse(current) |> Enum.join("") | parts]
-    parts |> Enum.reverse() |> Enum.map(& &1)
+  defp cast_quoted_suffix(content, "::" <> cast_as, original) do
+    if word_only?(cast_as), do: cast("#{content}::#{cast_as}"), else: cast(original)
+  end
+
+  defp cast_quoted_suffix(_content, _suffix, original), do: cast(original)
+
+  defp word_only?(<<>>), do: false
+  defp word_only?(bin), do: word_chars?(bin)
+
+  defp word_chars?(<<>>), do: true
+
+  defp word_chars?(<<c, rest::binary>>)
+       when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or c == ?_,
+       do: word_chars?(rest)
+
+  defp word_chars?(_), do: false
+
+  defp cast_unquoted_list_element("true"), do: true
+  defp cast_unquoted_list_element("TRUE"), do: true
+  defp cast_unquoted_list_element("True"), do: true
+  defp cast_unquoted_list_element("false"), do: false
+  defp cast_unquoted_list_element("FALSE"), do: false
+  defp cast_unquoted_list_element("False"), do: false
+  defp cast_unquoted_list_element("nil"), do: nil
+  defp cast_unquoted_list_element("NIL"), do: nil
+  defp cast_unquoted_list_element("Nil"), do: nil
+  defp cast_unquoted_list_element("null"), do: nil
+  defp cast_unquoted_list_element("NULL"), do: nil
+  defp cast_unquoted_list_element("Null"), do: nil
+
+  defp cast_unquoted_list_element(<<c, _::binary>> = v) when c in ?0..?9 or c == ?- or c == ?. do
+    case cast_number(v) do
+      {:ok, num} -> num
+      _ -> cast(v)
+    end
+  end
+
+  defp cast_unquoted_list_element(v), do: cast(v)
+
+  defp trim_ascii_ws(bin) do
+    size = byte_size(bin)
+    left = skip_leading_ws(bin, 0, size)
+
+    if left == size do
+      ""
+    else
+      right = skip_trailing_ws(bin, size - 1, left)
+      if left == 0 and right == size - 1, do: bin, else: binary_part(bin, left, right - left + 1)
+    end
+  end
+
+  defp skip_leading_ws(_bin, pos, size) when pos >= size, do: size
+
+  defp skip_leading_ws(bin, pos, size) do
+    c = :binary.at(bin, pos)
+    if c == 32 or c in 9..13, do: skip_leading_ws(bin, pos + 1, size), else: pos
+  end
+
+  defp skip_trailing_ws(_bin, pos, min_pos) when pos <= min_pos, do: min_pos
+
+  defp skip_trailing_ws(bin, pos, min_pos) do
+    c = :binary.at(bin, pos)
+    if c == 32 or c in 9..13, do: skip_trailing_ws(bin, pos - 1, min_pos), else: pos
   end
 
   @doc """
   Returns true if the string contains a `::DATE` type cast suffix.
   """
   @spec date?(any()) :: boolean()
-  def date?(string) when is_binary(string), do: String.contains?(string, "::DATE")
+  def date?(string) when is_binary(string), do: :binary.match(string, "::DATE") != :nomatch
   def date?(_), do: false
 
   @doc """
   Returns true if the string contains a `::DATETIME` type cast suffix.
   """
   @spec datetime?(any()) :: boolean()
-  def datetime?(string) when is_binary(string), do: String.contains?(string, "::DATETIME")
+  def datetime?(string) when is_binary(string),
+    do: :binary.match(string, "::DATETIME") != :nomatch
+
   def datetime?(_), do: false
 
   @doc """
@@ -298,16 +529,17 @@ defmodule Predicated.Query do
   """
   @spec cast_date(any()) :: {:ok, Date.t()} | any()
   def cast_date(value) when is_binary(value) do
-    if date?(value) do
-      String.split(value, "::")
-      |> List.first()
-      |> Date.from_iso8601()
-      |> case do
-        {:ok, date} -> {:ok, date}
-        _ -> value
-      end
-    else
-      value
+    case :binary.match(value, "::DATE") do
+      :nomatch ->
+        value
+
+      _ ->
+        {idx, _} = :binary.match(value, "::")
+
+        case Date.from_iso8601(binary_part(value, 0, idx)) do
+          {:ok, date} -> {:ok, date}
+          _ -> value
+        end
     end
   end
 
@@ -318,23 +550,27 @@ defmodule Predicated.Query do
   """
   @spec cast_datetime(any()) :: {:ok, DateTime.t()} | any()
   def cast_datetime(value) when is_binary(value) do
-    if datetime?(value) do
-      String.split(value, "::")
-      |> List.first()
-      |> DateTime.from_iso8601()
-      |> case do
-        {:ok, datetime, _} -> {:ok, datetime}
-        _ -> value
-      end
-    else
-      value
+    case :binary.match(value, "::DATETIME") do
+      :nomatch ->
+        value
+
+      _ ->
+        {idx, _} = :binary.match(value, "::")
+
+        case DateTime.from_iso8601(binary_part(value, 0, idx)) do
+          {:ok, datetime, _} -> {:ok, datetime}
+          _ -> value
+        end
     end
   end
 
   def cast_datetime(value), do: value
 
   defp contains_cast_suffix?(value) when is_binary(value) do
-    String.contains?(value, "::DATE") or String.contains?(value, "::DATETIME")
+    case :binary.match(value, "::DATE") do
+      :nomatch -> false
+      _ -> true
+    end
   end
 
   defp invalid_cast?(value) when is_list(value) do
@@ -350,32 +586,50 @@ defmodule Predicated.Query do
   """
   @spec validate_results([Predicated.Predicate.t()]) :: :ok | {:error, atom()}
   def validate_results(results) do
-    cond do
-      Enum.any?(results, &invalid_in_predicate?/1) -> {:error, :invalid_cast}
-      Enum.any?(results, &unsupported_length_size?/1) -> {:error, :unsupported_length_size}
-      true -> :ok
+    case validate_loop(results, false) do
+      :invalid_cast -> {:error, :invalid_cast}
+      :unsupported_length_size -> {:error, :unsupported_length_size}
+      :ok -> :ok
     end
   end
 
-  defp unsupported_length_size?(%Predicate{condition: %Condition{identifier: id}})
-       when is_binary(id) do
-    String.contains?(id, ".length") or String.contains?(id, ".size")
+  defp validate_loop([], false), do: :ok
+  defp validate_loop([], true), do: :unsupported_length_size
+
+  defp validate_loop(
+         [%Predicate{condition: %Condition{identifier: id, expression: expr}} | rest],
+         unsupported?
+       ) do
+    if invalid_cast?(expr) do
+      :invalid_cast
+    else
+      next_unsupported = unsupported? or unsupported_identifier?(id)
+      validate_loop(rest, next_unsupported)
+    end
   end
 
-  defp unsupported_length_size?(%Predicate{predicates: predicates}) when is_list(predicates) do
-    Enum.any?(predicates, &unsupported_length_size?/1)
+  defp validate_loop([%Predicate{predicates: predicates} | rest], unsupported?)
+       when is_list(predicates) do
+    case validate_loop(predicates, false) do
+      :invalid_cast -> :invalid_cast
+      :unsupported_length_size -> validate_loop(rest, true)
+      :ok -> validate_loop(rest, unsupported?)
+    end
   end
 
-  defp unsupported_length_size?(_), do: false
+  defp validate_loop([_ | rest], unsupported?), do: validate_loop(rest, unsupported?)
 
-  defp invalid_in_predicate?(%Predicate{condition: %Condition{expression: expr}}),
-    do: invalid_cast?(expr)
+  defp unsupported_identifier?(id) when is_binary(id) do
+    case :binary.match(id, ".") do
+      :nomatch ->
+        false
 
-  defp invalid_in_predicate?(%Predicate{predicates: predicates}) when is_list(predicates) do
-    Enum.any?(predicates, &invalid_in_predicate?/1)
+      _ ->
+        :binary.match(id, ".length") != :nomatch or :binary.match(id, ".size") != :nomatch
+    end
   end
 
-  defp invalid_in_predicate?(_), do: false
+  defp unsupported_identifier?(_), do: false
 
   @doc """
   Casts a boolean string ("true", "false", case-insensitive) to a boolean value.
@@ -405,14 +659,51 @@ defmodule Predicated.Query do
   Returns true if the value is or represents a number (integer, float, or numeric string).
   """
   @spec number?(any()) :: boolean()
-  def number?(value) when is_binary(value) do
-    # Allow scientific notation (e.g., 1.23e10, 1.23E-5)
-    String.match?(value, ~r/^-?[0-9]*\.?[0-9]+([eE][+-]?[0-9]+)?$/)
-  end
-
+  def number?(value) when is_binary(value), do: valid_number_bin?(value)
   def number?(value) when is_integer(value), do: true
   def number?(value) when is_float(value), do: true
   def number?(_), do: false
+
+  # Matches /^-?[0-9]*\.?[0-9]+([eE][+-]?[0-9]+)?$/ without regex overhead
+  defp valid_number_bin?(<<"-", rest::binary>>), do: valid_num_start?(rest)
+  defp valid_number_bin?(bin), do: valid_num_start?(bin)
+
+  defp valid_num_start?(<<".", c, rest::binary>>) when c in ?0..?9,
+    do: valid_num_frac?(rest)
+
+  defp valid_num_start?(<<c, rest::binary>>) when c in ?0..?9,
+    do: valid_num_whole?(rest)
+
+  defp valid_num_start?(_), do: false
+
+  defp valid_num_whole?(<<>>), do: true
+  defp valid_num_whole?(<<c, rest::binary>>) when c in ?0..?9, do: valid_num_whole?(rest)
+
+  defp valid_num_whole?(<<".", c, rest::binary>>) when c in ?0..?9,
+    do: valid_num_frac?(rest)
+
+  defp valid_num_whole?(<<e, rest::binary>>) when e in [?e, ?E], do: valid_num_exp?(rest)
+  defp valid_num_whole?(_), do: false
+
+  defp valid_num_frac?(<<>>), do: true
+  defp valid_num_frac?(<<c, rest::binary>>) when c in ?0..?9, do: valid_num_frac?(rest)
+  defp valid_num_frac?(<<e, rest::binary>>) when e in [?e, ?E], do: valid_num_exp?(rest)
+  defp valid_num_frac?(_), do: false
+
+  defp valid_num_exp?(<<sign, c, rest::binary>>) when sign in [?+, ?-] and c in ?0..?9,
+    do: valid_num_exp_digits?(rest)
+
+  defp valid_num_exp?(<<c, rest::binary>>) when c in ?0..?9,
+    do: valid_num_exp_digits?(rest)
+
+  defp valid_num_exp?(_), do: false
+
+  defp valid_num_exp_digits?(<<>>), do: true
+
+  defp valid_num_exp_digits?(<<c, rest::binary>>) when c in ?0..?9,
+    do: valid_num_exp_digits?(rest)
+
+  defp valid_num_exp_digits?(_), do: false
 
   @doc """
   Casts a numeric string to an integer or float value.
@@ -420,7 +711,7 @@ defmodule Predicated.Query do
   @spec cast_number(any()) :: {:ok, number()} | any()
   def cast_number(value) when is_binary(value) do
     cond do
-      not number?(value) -> value
+      not valid_number_bin?(value) -> value
       float_string?(value) -> parse_float(value)
       true -> parse_integer(value)
     end
@@ -429,11 +720,16 @@ defmodule Predicated.Query do
   def cast_number(value), do: value
 
   defp float_string?(value) do
-    String.contains?(value, ".") or String.contains?(value, "e") or String.contains?(value, "E")
+    :binary.match(value, [".", "e", "E"]) != :nomatch
   end
 
   defp parse_float(value) do
-    normalized = if String.starts_with?(value, "."), do: "0" <> value, else: value
+    normalized =
+      case value do
+        <<"-.", rest::binary>> -> "-0." <> rest
+        <<".", _::binary>> -> "0" <> value
+        _ -> value
+      end
 
     case Float.parse(normalized) do
       {number, _remainder} -> {:ok, number}
@@ -455,30 +751,51 @@ defmodule Predicated.Query do
   def cast_string({:ok, _} = value), do: value
 
   def cast_string(value) when is_binary(value) do
-    # Unescape backslashes
-    unescaped = String.replace(value, "\\\\", "\\")
-    {:ok, unescaped}
+    {:ok, unescape_backslashes(value)}
   end
 
   def cast_string(value), do: {:ok, value}
+
+  defp unescape_backslashes(value) do
+    case :binary.match(value, "\\\\") do
+      :nomatch -> value
+      _ -> String.replace(value, "\\\\", "\\")
+    end
+  end
 
   @doc """
   Extracts the logical operator from a parsed result list.
   """
   @spec get_logical_operator(list()) :: :and | :or | nil
   def get_logical_operator([_, _, _, logical_operator]) when is_binary(logical_operator) do
-    logical_operator
-    |> String.downcase()
-    |> String.to_existing_atom()
+    parse_logical_op(logical_operator)
   end
 
   def get_logical_operator(_) do
     nil
   end
 
-  defp normalize_comparison_operator(op) when is_binary(op) do
-    String.downcase(op)
+  defp parse_logical_op("AND"), do: :and
+  defp parse_logical_op("and"), do: :and
+  defp parse_logical_op("And"), do: :and
+  defp parse_logical_op("OR"), do: :or
+  defp parse_logical_op("or"), do: :or
+  defp parse_logical_op("Or"), do: :or
+
+  defp parse_logical_op(op) do
+    op
+    |> String.downcase()
+    |> String.to_existing_atom()
   end
 
+  defp normalize_comparison_operator(op)
+       when op in ["==", "!=", ">=", "<=", ">", "<", "in", "contains", "not contains"],
+       do: op
+
+  defp normalize_comparison_operator("IN"), do: "in"
+  defp normalize_comparison_operator("In"), do: "in"
+  defp normalize_comparison_operator("CONTAINS"), do: "contains"
+  defp normalize_comparison_operator("NOT CONTAINS"), do: "not contains"
+  defp normalize_comparison_operator(op) when is_binary(op), do: String.downcase(op)
   defp normalize_comparison_operator(op), do: op
 end

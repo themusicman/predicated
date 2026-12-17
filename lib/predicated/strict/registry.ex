@@ -15,21 +15,22 @@ defmodule Predicated.Strict.Registry do
     {"duration", [:datetime, :datetime, :string], :integer,
      "Elapsed whole units, first minus second."}
   ]
+
+  @builtins_map Map.new(@builtins, fn {name, args, result, description} ->
+                  {name,
+                   %{
+                     name: name,
+                     args: args,
+                     returns: result,
+                     description: description,
+                     cost: 1,
+                     version: 1,
+                     kind: :builtin
+                   }}
+                end)
+
   @doc "Returns the signatures, versions and costs of the built-in functions."
-  def builtins do
-    Map.new(@builtins, fn {name, args, result, description} ->
-      {name,
-       %{
-         name: name,
-         args: args,
-         returns: result,
-         description: description,
-         cost: 1,
-         version: 1,
-         kind: :builtin
-       }}
-    end)
-  end
+  def builtins, do: @builtins_map
 
   @doc "Checks a declared scalar or homogeneous list type."
   def valid_type?({:list, t}), do: scalar?(t)
@@ -37,10 +38,12 @@ defmodule Predicated.Strict.Registry do
   defp scalar?(t), do: t in [:integer, :decimal, :string, :boolean, :date, :datetime]
 
   @doc "Validates host signatures and merges them with reserved built-in names."
+  def build([]), do: @builtins_map
+
   def build(definitions) do
     if length(definitions) > 64, do: fail(:registry_limit, {0, 0})
 
-    Enum.reduce(definitions, builtins(), fn definition, acc ->
+    Enum.reduce(definitions, @builtins_map, fn definition, acc ->
       f = validate(definition)
       if Map.has_key?(acc, f.name), do: fail(:duplicate_function, {0, 0})
       Map.put(acc, f.name, f)
@@ -58,7 +61,7 @@ defmodule Predicated.Strict.Registry do
          } = f
        )
        when is_binary(name) and is_list(args) and is_binary(desc) and cost in 1..100_000 do
-    unless Regex.match?(~r/\A[a-zA-Z_]\w*\z/, name) and
+    unless valid_ident?(name) and
              version?(version) and
              length(args) <= 32 and Enum.all?(args, &valid_type?/1) and valid_type?(result),
            do: fail(:invalid_function, {0, 0})
@@ -89,18 +92,56 @@ defmodule Predicated.Strict.Registry do
 
   defp valid_params?(params) do
     Enum.uniq(params) == params and
-      Enum.all?(params, &(is_binary(&1) and Regex.match?(~r/\A[a-zA-Z_]\w*\z/, &1)))
+      Enum.all?(params, &(is_binary(&1) and valid_ident?(&1)))
   end
 
+  defp valid_ident?(<<c, rest::binary>>)
+       when c in ?a..?z or c in ?A..?Z or c == ?_,
+       do: valid_ident_rest?(rest)
+
+  defp valid_ident?(_), do: false
+
+  defp valid_ident_rest?(<<>>), do: true
+
+  defp valid_ident_rest?(<<c, rest::binary>>)
+       when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or c == ?_,
+       do: valid_ident_rest?(rest)
+
+  defp valid_ident_rest?(_), do: false
+
   @doc "Lists call sites with their source spans."
-  def calls(node) do
-    for %{kind: :call} = n <- nodes(node), do: {n.value, n.span}
+  def calls(node), do: :lists.reverse(collect_calls(node, []))
+
+  defp collect_calls(%{kind: :call, value: name, span: span, children: children}, acc) do
+    collect_calls_list(children, [{name, span} | acc])
+  end
+
+  defp collect_calls(%{children: children}, acc) do
+    collect_calls_list(children, acc)
+  end
+
+  defp collect_calls_list([], acc), do: acc
+
+  defp collect_calls_list([child | rest], acc) do
+    collect_calls_list(rest, collect_calls(child, acc))
   end
 
   @doc "Returns nodes in preorder."
-  def nodes(node), do: [node | Enum.flat_map(node.children, &nodes/1)]
+  def nodes(node), do: :lists.reverse(collect_nodes(node, []))
+
+  defp collect_nodes(%{children: children} = node, acc) do
+    collect_nodes_list(children, [node | acc])
+  end
+
+  defp collect_nodes_list([], acc), do: acc
+
+  defp collect_nodes_list([child | rest], acc) do
+    collect_nodes_list(rest, collect_nodes(child, acc))
+  end
 
   @doc "Resolves transitive dependencies and rejects cycles."
+  def reachable([], _registry), do: %{}
+
   def reachable(calls, registry) do
     Enum.reduce(calls, %{}, &visit(&1, &2, registry, []))
   end

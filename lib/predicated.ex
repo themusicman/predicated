@@ -50,7 +50,7 @@ defmodule Predicated do
   alias Predicated.Query
   alias Predicated.Predicate
 
-  @spec test(String.t() | [Predicate.t()], map(), list()) :: boolean()
+  @spec test(String.t() | [Predicate.t()], map() | keyword(), list()) :: boolean()
   def test(predicates, subject, acc \\ [])
 
   def test(query, subject, acc) when is_binary(query) do
@@ -91,15 +91,16 @@ defmodule Predicated do
       iex> Predicated.test("(role == 'admin' OR role == 'moderator') AND active == true", %{role: "admin", active: true})
       true
   """
-  # This handles the case when there are group predicates.
-  # ex. (b == 1 || b == 2) && c == 3
+  def test(predicates, subject, []) when is_list(predicates) do
+    eval_predicates(predicates, subject)
+  end
+
+  # Handles callers explicitly passing a pre-populated accumulator
   def test([%{condition: nil, predicates: [_ | _] = predicates} = predicate | rest], subject, acc) do
-    result = {predicate.logical_operator, test(predicates, subject, []), nil}
+    result = {predicate.logical_operator, eval_predicates(predicates, subject), nil}
     test(rest, subject, [result | acc])
   end
 
-  # This handles the case when there are non-grouped predicates.
-  # ex. b == 1 || b == 2 && c == 3
   def test(
         [%{condition: condition, predicates: []} = predicate | rest],
         subject,
@@ -110,11 +111,40 @@ defmodule Predicated do
     test(rest, subject, [result | acc])
   end
 
-  # This handles the case when we have tested all predicates and we need to compile the final result
   def test([], _subject, acc) do
-    # acc is built in reverse order, so reverse it for compile
-    compile(Enum.reverse(acc), nil, true)
+    compile(:lists.reverse(acc), nil, true)
   end
+
+  # Short-circuiting AND-before-OR evaluator with zero intermediate allocations
+  defp eval_predicates([], _subject), do: false
+
+  defp eval_predicates([predicate | rest], subject) do
+    passed = !!eval_single(predicate, subject)
+
+    case predicate.logical_operator do
+      op when op in [:or, nil] ->
+        if passed, do: true, else: eval_predicates(rest, subject)
+
+      _ ->
+        if passed, do: eval_predicates(rest, subject), else: skip_and_group(rest, subject)
+    end
+  end
+
+  defp eval_single(%{condition: nil, predicates: [_ | _] = predicates}, subject) do
+    eval_predicates(predicates, subject)
+  end
+
+  defp eval_single(%{condition: condition, predicates: []}, subject) when not is_nil(condition) do
+    eval(condition, subject)
+  end
+
+  defp skip_and_group([], _subject), do: false
+
+  defp skip_and_group([%{logical_operator: op} | rest], subject) when op in [:or, nil] do
+    eval_predicates(rest, subject)
+  end
+
+  defp skip_and_group([_ | rest], subject), do: skip_and_group(rest, subject)
 
   @doc """
   Compiles the final result of testing all predicates.
@@ -131,25 +161,23 @@ defmodule Predicated do
   ## Returns
     Final boolean result after applying all logical operators
   """
-  # first result to be compiled
-  # New compilation that enforces AND precedence over OR.
-  # Each tuple is {operator_to_next, bool, _} per current structure.
   @spec compile(list(), any(), any()) :: boolean()
   def compile(results, _previous, _acc) do
-    {groups, _current_and} =
-      Enum.reduce(results, {[], true}, fn {op, bool, _}, {acc_groups, acc_and} ->
-        new_and = acc_and && bool
+    compile_results(results, true)
+  end
 
-        case op do
-          :or -> {[new_and | acc_groups], true}
-          nil -> {[new_and | acc_groups], true}
-          :and -> {acc_groups, new_and}
-          _ -> {acc_groups, new_and}
-        end
-      end)
+  defp compile_results([], _acc_and), do: false
 
-    # OR across groups (any group true passes)
-    Enum.any?(groups, & &1)
+  defp compile_results([{op, bool, _} | rest], acc_and) do
+    new_and = acc_and && bool
+
+    case op do
+      o when o in [:or, nil] ->
+        if new_and, do: true, else: compile_results(rest, true)
+
+      _ ->
+        compile_results(rest, new_and)
+    end
   end
 
   @doc """
@@ -181,52 +209,58 @@ defmodule Predicated do
   ## Returns
     Boolean result of the comparison, or nil if operator not supported
   """
-  @spec eval(Predicated.Condition.t() | map(), map()) :: boolean() | nil
+  @spec eval(Predicated.Condition.t() | map(), map() | keyword()) :: boolean() | nil
   def eval(%{identifier: identifier, comparison_operator: "==", expression: expression}, subject) do
-    {_path, subject_value} = path_and_value(identifier, subject)
+    subject_value = fetch_value(identifier, subject)
 
-    cond do
-      date?(expression) ->
+    case expression do
+      %Date{} ->
         if is_nil(subject_value), do: false, else: Date.compare(subject_value, expression) == :eq
 
-      datetime?(expression) ->
+      %DateTime{} ->
         compare_datetimes(subject_value, expression) == :eq
 
-      true ->
+      %NaiveDateTime{} ->
+        compare_datetimes(subject_value, expression) == :eq
+
+      _ ->
         subject_value == expression
     end
   end
 
   def eval(%{identifier: identifier, comparison_operator: "!=", expression: expression}, subject) do
-    {_path, subject_value} = path_and_value(identifier, subject)
+    subject_value = fetch_value(identifier, subject)
 
-    cond do
-      date?(expression) ->
+    case expression do
+      %Date{} ->
         if is_nil(subject_value), do: true, else: Date.compare(subject_value, expression) != :eq
 
-      datetime?(expression) ->
+      %DateTime{} ->
         compare_datetimes(subject_value, expression) != :eq
 
-      true ->
+      %NaiveDateTime{} ->
+        compare_datetimes(subject_value, expression) != :eq
+
+      _ ->
         subject_value != expression
     end
   end
 
   def eval(%{identifier: identifier, comparison_operator: ">", expression: expression}, subject) do
-    {_path, subject_value} = path_and_value(identifier, subject)
+    subject_value = fetch_value(identifier, subject)
 
     cond do
+      is_number(subject_value) and is_number(expression) ->
+        subject_value > expression
+
       is_nil(subject_value) ->
         false
 
-      date?(expression) ->
+      is_struct(expression, Date) ->
         Date.compare(subject_value, expression) == :gt
 
-      datetime?(expression) ->
+      is_struct(expression, DateTime) or is_struct(expression, NaiveDateTime) ->
         compare_datetimes(subject_value, expression) == :gt
-
-      is_number(subject_value) and is_number(expression) ->
-        subject_value > expression
 
       true ->
         false
@@ -234,20 +268,20 @@ defmodule Predicated do
   end
 
   def eval(%{identifier: identifier, comparison_operator: ">=", expression: expression}, subject) do
-    {_path, subject_value} = path_and_value(identifier, subject)
+    subject_value = fetch_value(identifier, subject)
 
     cond do
+      is_number(subject_value) and is_number(expression) ->
+        subject_value >= expression
+
       is_nil(subject_value) ->
         false
 
-      date?(expression) ->
-        Date.compare(subject_value, expression) in [:eq, :gt]
+      is_struct(expression, Date) ->
+        Date.compare(subject_value, expression) != :lt
 
-      datetime?(expression) ->
-        compare_datetimes(subject_value, expression) in [:eq, :gt]
-
-      is_number(subject_value) and is_number(expression) ->
-        subject_value >= expression
+      is_struct(expression, DateTime) or is_struct(expression, NaiveDateTime) ->
+        compare_datetimes(subject_value, expression) != :lt
 
       true ->
         false
@@ -255,20 +289,20 @@ defmodule Predicated do
   end
 
   def eval(%{identifier: identifier, comparison_operator: "<", expression: expression}, subject) do
-    {_path, subject_value} = path_and_value(identifier, subject)
+    subject_value = fetch_value(identifier, subject)
 
     cond do
+      is_number(subject_value) and is_number(expression) ->
+        subject_value < expression
+
       is_nil(subject_value) ->
         false
 
-      date?(expression) ->
+      is_struct(expression, Date) ->
         Date.compare(subject_value, expression) == :lt
 
-      datetime?(expression) ->
+      is_struct(expression, DateTime) or is_struct(expression, NaiveDateTime) ->
         compare_datetimes(subject_value, expression) == :lt
-
-      is_number(subject_value) and is_number(expression) ->
-        subject_value < expression
 
       true ->
         false
@@ -276,20 +310,20 @@ defmodule Predicated do
   end
 
   def eval(%{identifier: identifier, comparison_operator: "<=", expression: expression}, subject) do
-    {_path, subject_value} = path_and_value(identifier, subject)
+    subject_value = fetch_value(identifier, subject)
 
     cond do
+      is_number(subject_value) and is_number(expression) ->
+        subject_value <= expression
+
       is_nil(subject_value) ->
         false
 
-      date?(expression) ->
-        Date.compare(subject_value, expression) in [:eq, :lt]
+      is_struct(expression, Date) ->
+        Date.compare(subject_value, expression) != :gt
 
-      datetime?(expression) ->
-        compare_datetimes(subject_value, expression) in [:eq, :lt]
-
-      is_number(subject_value) and is_number(expression) ->
-        subject_value <= expression
+      is_struct(expression, DateTime) or is_struct(expression, NaiveDateTime) ->
+        compare_datetimes(subject_value, expression) != :gt
 
       true ->
         false
@@ -300,39 +334,27 @@ defmodule Predicated do
         %{identifier: identifier, comparison_operator: "contains", expression: expression},
         subject
       ) do
-    {_path, subject_value} = path_and_value(identifier, subject)
+    subject_value = fetch_value(identifier, subject)
 
-    cond do
-      is_nil(subject_value) -> false
-      is_list(subject_value) -> Enum.member?(subject_value, expression)
-      true -> false
-    end
+    if is_list(subject_value), do: :lists.member(expression, subject_value), else: false
   end
 
   def eval(
         %{identifier: identifier, comparison_operator: "in", expression: expression},
         subject
       ) do
-    {_path, subject_value} = path_and_value(identifier, subject)
+    subject_value = fetch_value(identifier, subject)
 
-    cond do
-      is_nil(expression) -> false
-      is_list(expression) -> Enum.member?(expression, subject_value)
-      true -> false
-    end
+    if is_list(expression), do: :lists.member(subject_value, expression), else: false
   end
 
   def eval(
         %{identifier: identifier, comparison_operator: "not contains", expression: expression},
         subject
       ) do
-    {_path, subject_value} = path_and_value(identifier, subject)
+    subject_value = fetch_value(identifier, subject)
 
-    cond do
-      is_nil(subject_value) -> false
-      is_list(subject_value) -> not Enum.member?(subject_value, expression)
-      true -> false
-    end
+    if is_list(subject_value), do: not :lists.member(expression, subject_value), else: false
   end
 
   # TODO: Add support for additional operators:
@@ -376,39 +398,83 @@ defmodule Predicated do
   """
   @spec path_and_value(String.t(), map() | keyword()) :: {list(), any()}
   def path_and_value(identifier, subject) do
-    path_keys = String.split(identifier, ".")
+    case :binary.match(identifier, ".") do
+      :nomatch ->
+        key = safe_to_existing_atom(identifier)
+        {[key], step_value(subject, key)}
 
-    {path, value} =
-      Enum.reduce_while(path_keys, {[], subject}, fn key_string, {path_acc, acc} ->
-        key = safe_to_existing_atom(key_string)
-        new_path = [key | path_acc]
-        step_into(acc, key, new_path)
-      end)
-
-    {Enum.reverse(path), value}
+      _ ->
+        walk_path_and_value(:binary.split(identifier, ".", [:global]), subject, [])
+    end
   end
+
+  defp fetch_value(identifier, subject) do
+    case :binary.match(identifier, ".") do
+      :nomatch ->
+        step_value(subject, safe_to_existing_atom(identifier))
+
+      _ ->
+        walk_value(:binary.split(identifier, ".", [:global]), subject)
+    end
+  end
+
+  defp walk_value([], acc), do: acc
+
+  defp walk_value([key_string | rest], acc) when is_map(acc) do
+    key = safe_to_existing_atom(key_string)
+    walk_value(rest, Map.get(acc, key))
+  end
+
+  defp walk_value([key_string | rest], acc) when is_list(acc) do
+    key = safe_to_existing_atom(key_string)
+
+    if is_atom(key) and Keyword.keyword?(acc) do
+      walk_value(rest, Keyword.get(acc, key))
+    else
+      nil
+    end
+  end
+
+  defp walk_value(_, _), do: nil
+
+  defp walk_path_and_value([], acc, path_acc), do: {:lists.reverse(path_acc), acc}
+
+  defp walk_path_and_value([key_string | rest], acc, path_acc) when is_map(acc) do
+    key = safe_to_existing_atom(key_string)
+    walk_path_and_value(rest, Map.get(acc, key), [key | path_acc])
+  end
+
+  defp walk_path_and_value([key_string | rest], acc, path_acc) when is_list(acc) do
+    key = safe_to_existing_atom(key_string)
+    new_path = [key | path_acc]
+
+    if is_atom(key) and Keyword.keyword?(acc) do
+      walk_path_and_value(rest, Keyword.get(acc, key), new_path)
+    else
+      {:lists.reverse(new_path), nil}
+    end
+  end
+
+  defp walk_path_and_value([key_string | _rest], _acc, path_acc) do
+    key = safe_to_existing_atom(key_string)
+    {:lists.reverse([key | path_acc]), nil}
+  end
+
+  defp step_value(acc, key) when is_map(acc), do: Map.get(acc, key)
+
+  defp step_value(acc, key) when is_list(acc) and is_atom(key) do
+    if Keyword.keyword?(acc), do: Keyword.get(acc, key), else: nil
+  end
+
+  defp step_value(_acc, _key), do: nil
 
   # Only try to convert to existing atoms to prevent atom exhaustion.
   # Never create new atoms from user input.
   defp safe_to_existing_atom(key_string) do
-    String.to_existing_atom(key_string)
-  rescue
-    ArgumentError -> key_string
+    :erlang.binary_to_existing_atom(key_string, :utf8)
+  catch
+    :error, :badarg -> key_string
   end
-
-  defp step_into(acc, key, path) when is_map(acc) do
-    {:cont, {path, Map.get(acc, key)}}
-  end
-
-  defp step_into(acc, key, path) when is_list(acc) and is_atom(key) do
-    if Keyword.keyword?(acc) do
-      {:cont, {path, Keyword.get(acc, key)}}
-    else
-      {:halt, {path, nil}}
-    end
-  end
-
-  defp step_into(_acc, _key, path), do: {:halt, {path, nil}}
 
   @doc """
   Returns true if the value is a Date struct.
@@ -425,24 +491,18 @@ defmodule Predicated do
   def datetime?(%NaiveDateTime{} = _datetime), do: true
   def datetime?(_), do: false
 
-  defp compare_datetimes(subject_value, expression) do
-    cond do
-      is_nil(subject_value) ->
-        :lt
+  defp compare_datetimes(%DateTime{} = subject_value, expression) do
+    DateTime.compare(subject_value, expression)
+  end
 
-      match?(%DateTime{}, subject_value) ->
-        DateTime.compare(subject_value, expression)
-
-      match?(%NaiveDateTime{}, subject_value) ->
-        case DateTime.from_naive(subject_value, "Etc/UTC") do
-          {:ok, dt} -> DateTime.compare(dt, expression)
-          _ -> :lt
-        end
-
-      true ->
-        :lt
+  defp compare_datetimes(%NaiveDateTime{} = subject_value, expression) do
+    case DateTime.from_naive(subject_value, "Etc/UTC") do
+      {:ok, dt} -> DateTime.compare(dt, expression)
+      _ -> :lt
     end
   end
+
+  defp compare_datetimes(_subject_value, _expression), do: :lt
 
   @doc """
   Converts a list of predicate structs back into a query string.
@@ -480,11 +540,9 @@ defmodule Predicated do
   """
   @spec to_query([Predicate.t()]) :: String.t()
   def to_query(predicates) do
-    Enum.reduce(predicates, [], fn predicate, acc ->
-      [Predicate.to_query(predicate), acc]
-    end)
-    |> Enum.reverse()
-    |> Enum.join(" ")
+    predicates
+    |> Predicate.to_query_iodata_list()
+    |> IO.iodata_to_binary()
   end
 
   @doc "Compiles strict expressions against declared fields. Defaults to a boolean result."

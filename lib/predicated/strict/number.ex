@@ -15,32 +15,55 @@ defmodule Predicated.Strict.Number do
   def checked(n) when is_integer(n) and n > -@limit and n < @limit, do: n
 
   def checked(%Decimal{coef: c, exp: e, sign: s} = n)
-      when is_integer(c) and c >= 0 and c < @limit and e in -48..48 and s in [-1, 1], do: n
+      when is_integer(c) and c >= 0 and c < @limit and e in -48..48 and s in [-1, 1],
+      do: n
 
   def checked(_), do: throw(:overflow)
 
   @doc "Converts bounded fixed-point text or an exact number to Decimal."
   def decimal(s) when is_binary(s) do
-    unless byte_size(s) <= 146 and Regex.match?(~r/\A-?\d+(?:\.\d+)?\z/, s),
-      do: throw(:invalid_decimal)
+    if byte_size(s) > 146, do: throw(:invalid_decimal)
 
     # Decimal 3 limits text parsing to 34 digits. Apply our own bounds on both majors.
-    {sign, digits} =
-      case s do
-        "-" <> rest -> {-1, rest}
-        _ -> {1, s}
-      end
+    case s do
+      <<"-", c, rest::binary>> when c in ?0..?9 ->
+        parse_whole(rest, -1, c - ?0)
 
-    {coefficient, exponent} =
-      case String.split(digits, ".") do
-        [whole] -> {whole, 0}
-        [whole, fraction] -> {whole <> fraction, -byte_size(fraction)}
-      end
+      <<c, rest::binary>> when c in ?0..?9 ->
+        parse_whole(rest, 1, c - ?0)
 
-    checked(Decimal.new(sign, String.to_integer(coefficient), exponent))
+      _ ->
+        throw(:invalid_decimal)
+    end
   end
 
-  def decimal(n), do: checked(n) |> Decimal.new()
+  def decimal(%Decimal{} = n), do: checked(n)
+  def decimal(n) when is_integer(n), do: checked(n) |> Decimal.new()
+  def decimal(_), do: throw(:overflow)
+
+  defp parse_whole(<<c, rest::binary>>, sign, acc) when c in ?0..?9 do
+    parse_whole(rest, sign, acc * 10 + (c - ?0))
+  end
+
+  defp parse_whole(<<".", c, rest::binary>>, sign, acc) when c in ?0..?9 do
+    parse_frac(rest, sign, acc * 10 + (c - ?0), 1)
+  end
+
+  defp parse_whole(<<>>, sign, acc) do
+    checked(%Decimal{sign: sign, coef: acc, exp: 0})
+  end
+
+  defp parse_whole(_, _, _), do: throw(:invalid_decimal)
+
+  defp parse_frac(<<c, rest::binary>>, sign, acc, scale) when c in ?0..?9 do
+    parse_frac(rest, sign, acc * 10 + (c - ?0), scale + 1)
+  end
+
+  defp parse_frac(<<>>, sign, acc, scale) do
+    checked(%Decimal{sign: sign, coef: acc, exp: -scale})
+  end
+
+  defp parse_frac(_, _, _, _), do: throw(:invalid_decimal)
 
   @doc "Calculates a bounded result without converting to floating point."
   def arithmetic("/", a, b), do: divide(a, b)
@@ -83,20 +106,33 @@ defmodule Predicated.Strict.Number do
     if y.coef == 0, do: throw(:division_by_zero)
     if scale, do: validate(scale, mode)
     power = x.exp - y.exp + (scale || 48)
-    num = x.coef * Integer.pow(10, max(power, 0))
-    den = y.coef * Integer.pow(10, max(-power, 0))
+
+    {num, den} =
+      cond do
+        power > 0 -> {x.coef * pow10(power), y.coef}
+        power < 0 -> {x.coef, y.coef * pow10(-power)}
+        true -> {x.coef, y.coef}
+      end
+
     q = div(num, den)
     r = rem(num, den)
     sign = x.sign * y.sign
 
     if scale do
       extra = increment(mode, sign, q, r, den)
-      checked(Decimal.new(sign, q + extra, -scale))
+      checked(%Decimal{sign: sign, coef: q + extra, exp: -scale})
     else
       if r != 0, do: inexact(num, den)
-      checked(Decimal.normalize(Decimal.new(sign, q, -48)))
+      checked(Decimal.normalize(%Decimal{sign: sign, coef: q, exp: -48}))
     end
   end
+
+  defp pow10(0), do: 1
+  defp pow10(1), do: 10
+  defp pow10(2), do: 100
+  defp pow10(3), do: 1_000
+  defp pow10(4), do: 10_000
+  defp pow10(n), do: Integer.pow(10, n)
 
   defp inexact(num, den) do
     reduced = div(den, Integer.gcd(num, den))
