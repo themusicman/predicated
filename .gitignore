@@ -24,3 +24,6 @@ predicated-*.tar
 
 # Temporary files, for example, from tests.
 /tmp/
+
+# Local benchmark snapshots (saved via `mix bench --save <name>`)
+/bench/snapshots/

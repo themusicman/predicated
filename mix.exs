@@ -38,6 +38,7 @@ defmodule Predicated.MixProject do
       {:decimal, "~> 2.0 or ~> 3.0"},
       {:flamel, "~> 1.4"},
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
+      {:benchee, "~> 1.3", only: :dev},
       {:doctor, "~> 0.22.0 or ~> 0.23.0", only: [:dev, :test]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
     ]
@@ -58,6 +59,7 @@ defmodule Predicated.MixProject do
 
   defp aliases do
     [
+      bench: &run_bench/1,
       check: [
         "format --check-formatted",
         "compile --warnings-as-errors",
@@ -66,6 +68,10 @@ defmodule Predicated.MixProject do
         "test"
       ]
     ]
+  end
+
+  defp run_bench(args) do
+    Mix.Task.run("run", ["bench/run.exs" | args])
   end
 
   defp docs do

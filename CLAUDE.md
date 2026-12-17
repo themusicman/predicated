@@ -15,6 +15,7 @@ Predicated is an Elixir library for building and evaluating predicates against i
 - `mix format` — format code
 - `mix credo list --format=oneline` — static analysis
 - `mix doctor` — documentation coverage report
+- `mix bench` — run the Benchee performance benchmark suite (see `bench/README.md`; supports `--quick`, `--save`, `--compare`, `--filter`, `--footprint`)
 
 The `check` alias runs in the `:test` environment (configured via `cli/0`).
 
