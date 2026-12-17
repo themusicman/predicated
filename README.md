@@ -12,7 +12,7 @@ Add `predicated` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:predicated, "~> 1.1"}
+    {:predicated, "~> 1.2"}
   ]
 end
 ```
